@@ -1,0 +1,113 @@
+# -*- coding: utf-8 -*-
+# BƯỚC 0.1 — Likert (1–7) -> TFN {L, M, U} cho nhiều sheet 1→10
+
+import os, io
+import pandas as pd
+from google.colab import files
+
+# ========= Cấu hình =========
+TARGET_SHEETS = [str(i) for i in range(1, 10+1)]   # 1..10 (nếu thiếu sẽ tự fallback theo index)
+OUTPUT_XLSX   = "TFN_AllSheets_1_to_10 (RESOURCE)_L7.xlsx"
+
+# Thang Likert 1–7 -> TFN
+fuzzy_scale = {
+    1: (1, 1, 2),
+    2: (1, 2, 3),
+    3: (2, 3, 4),
+    4: (3, 4, 5),
+    5: (4, 5, 6),
+    6: (5, 6, 7),
+    7: (6, 7, 7),
+}
+
+USE_FIXED_6 = False  # bật để TFN string có 6 chữ số thập phân
+
+def fix6(x):
+    try: return f"{float(x):.6f}"
+    except: return ""
+
+def _to_int(v):
+    try:
+        if pd.isna(v): return None
+        return int(float(v))
+    except:
+        return None
+
+def _map_1to7_to_tfn(v):
+    k = _to_int(v)
+    if k is None or (k not in fuzzy_scale): return (float('nan'),)*3
+    return fuzzy_scale[k]
+
+def process_df(df: pd.DataFrame):
+    df = df.copy()
+    for c in df.columns:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    # 1) Triplet L/M/U theo từng cột
+    df_tfn = pd.DataFrame(index=df.index)
+    for col in df.columns:
+        t = df[col].map(_map_1to7_to_tfn)
+        df_tfn[f"{col}_L"] = t.map(lambda x: x[0])
+        df_tfn[f"{col}_M"] = t.map(lambda x: x[1])
+        df_tfn[f"{col}_U"] = t.map(lambda x: x[2])
+
+    # 2) Chuỗi TFN = {L, M, U} theo từng dòng & cột
+    df_str_rows = pd.DataFrame(index=df.index)
+    for col in df.columns:
+        Ls, Ms, Us = df_tfn[f"{col}_L"], df_tfn[f"{col}_M"], df_tfn[f"{col}_U"]
+        if USE_FIXED_6:
+            df_str_rows[f"{col}_TFN"] = [
+                f"{{{fix6(l)}, {fix6(m)}, {fix6(u)}}}" if pd.notna(l) and pd.notna(m) and pd.notna(u) else None
+                for l, m, u in zip(Ls, Ms, Us)
+            ]
+        else:
+            df_str_rows[f"{col}_TFN"] = [
+                f"{{{l}, {m}, {u}}}" if pd.notna(l) and pd.notna(m) and pd.notna(u) else None
+                for l, m, u in zip(Ls, Ms, Us)
+            ]
+
+    # 3) Trung bình theo tiêu chí (mỗi cột 1 dòng)
+    recs = []
+    for col in df.columns:
+        Lm = pd.to_numeric(df_tfn[f"{col}_L"], errors="coerce").mean()
+        Mm = pd.to_numeric(df_tfn[f"{col}_M"], errors="coerce").mean()
+        Um = pd.to_numeric(df_tfn[f"{col}_U"], errors="coerce").mean()
+        tfn_str = f"{{{fix6(Lm)}, {fix6(Mm)}, {fix6(Um)}}}" if USE_FIXED_6 else f"{{{Lm}, {Mm}, {Um}}}"
+        recs.append({"Criteria": col, "L_mean": Lm, "M_mean": Mm, "U_mean": Um, "TFN": tfn_str})
+    df_agg = pd.DataFrame(recs)
+    return df_tfn, df_str_rows, df_agg
+
+# ========= Upload =========
+print("Chọn workbook Likert (mỗi sheet = 1 nhóm/khối biến, mỗi cột = 1 tiêu chí).")
+uploaded = files.upload()
+if not uploaded: raise RuntimeError("Bạn chưa chọn file.")
+in_xlsx = next(k for k in uploaded.keys() if k.lower().endswith((".xlsx",".xls")))
+
+xls = pd.ExcelFile(io.BytesIO(uploaded[in_xlsx]))
+available = xls.sheet_names
+
+with pd.ExcelWriter(OUTPUT_XLSX, engine="xlsxwriter") as writer:
+    processed, missing = [], []
+    for i, lbl in enumerate(TARGET_SHEETS, start=1):
+        if lbl in available:
+            s = lbl
+        else:
+            s = available[i-1] if (i-1)<len(available) else None
+            if s is None:
+                missing.append(lbl); continue
+
+        try:
+            df = pd.read_excel(xls, sheet_name=s)
+            df_tfn, df_rows, df_agg = process_df(df)
+            base = f"S{lbl}"
+            df.to_excel(writer, sheet_name=f"{base}_Raw", index=False)
+            df_tfn.to_excel(writer, sheet_name=f"{base}_TFN_LMU", index=False)
+            df_rows.to_excel(writer, sheet_name=f"{base}_TFN_ByRow", index=False)
+            # Sheet chuẩn để dùng cho bước 0.2: mỗi tiêu chí 1 dòng, cột 'Criteria' và cột 'TFN' kiểu {L, M, U}
+            df_agg.to_excel(writer, sheet_name=f"{base}_TFN_Agg", index=False)
+            processed.append(s)
+        except Exception as e:
+            print(f"⚠️ Lỗi sheet '{s}':", e)
+
+print("✅ Đã xuất:", OUTPUT_XLSX)
+if missing: print("❗ Sheet thiếu:", missing)
